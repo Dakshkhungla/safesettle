@@ -21,6 +21,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The two concurrency guarantees, which are the project. Neither is cut for time.
  */
+@org.springframework.test.context.TestPropertySource(properties =
+        "spring.datasource.hikari.maximum-pool-size=32")
 class ConcurrencyTest extends IntegrationTestBase {
 
     @Test

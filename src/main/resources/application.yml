@@ -22,6 +22,12 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      connect-timeout: 200ms
+      timeout: 100ms
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:9092}
     producer:
@@ -38,6 +44,12 @@ spring:
       enable-auto-commit: false
 
 ledger:
+  cache:
+    # The cache is never an input to a decision: only GET balance reads it.
+    enabled: ${LEDGER_CACHE_ENABLED:true}
+    ttl-millis: 2000
+    jitter-millis: 500
+    lock-millis: 500
   kafka:
     # The broker is not in the money path. With this off the service runs, transfers settle,
     # and the outbox keeps the events until a relay is enabled.

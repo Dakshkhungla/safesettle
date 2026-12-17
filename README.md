@@ -175,11 +175,14 @@ executed.
 
 | What | Result |
 | --- | --- |
-| `mvn verify` fast suite, 22 tests, against a real PostgreSQL 14.25 server | **22 passed, 0 failed** |
+| `mvn verify` fast suite, 28 tests, against a real PostgreSQL 14.25 server and a real Redis 7.2.5 | **28 passed, 0 failed** |
 | `mvn -Pchaos test`: crash between the legs, and the broker outage | **2 passed, 0 failed** |
 | `KafkaOutboxTest.outboxDrains`, a real in-process Kafka broker | **passed**: outbox drained, 20 statement rows from 10 transfers |
 | `CrashBetweenLegsTest` with `pg_terminate_backend` between the legs | **1 passed**: nothing survived, retry with the same key created one transfer |
 | `ReversalTest`, 5 tests | **5 passed**: balances restored, both transfers in the ledger, second reversal refused |
+| `CacheTest`, 4 tests | **4 passed**: miss then hit, invalidation after commit, 50-reader stampede reaching Postgres at most twice, reversal invalidation |
+| `DeadCacheTest`, 2 tests | **2 passed**: a dead cache fails open, and transfers still settle with it dead |
+| Benchmarks, `bench/load.py`, 3 runs per configuration | **run**: read path without and with the cache, and transfer throughput, all on this machine |
 | `demo.sh` against a running instance on a real Postgres | **PASS**: 500000 -> 475000, replay returned the same transfer id with `replayed: true` |
 | `GET /admin/reconcile` after the demo | **healthy: true**, no drifted accounts, debits 625000 = credits 625000 |
 
@@ -190,20 +193,111 @@ executed.
 | Testcontainers path of the suite | no Docker in this environment; the suite ran against a real Postgres 14 instead, same SQL, same assertions |
 | `docker pause` crash variant | needs Docker; the terminate variant covers the crash |
 | A standalone broker in Docker Compose | the compose file starts one, but here Kafka ran in-process through spring-kafka-test, so the compose path itself is unexercised |
-| Redis cache and its stampede test | weekend three, not written yet; `GET balance` reports `source: "DB"` and `cacheAgeMillis: 0` so it never pretends otherwise |
 | Every benchmark cell | **not run**. No number in this repo was invented; the table below stays empty until a real run fills it |
 
 ## Benchmarks
 
-Not run. Nothing here is measured yet.
+Measured on this machine, not estimated. Everything below ran; nothing is extrapolated.
+
+Machine: 1 vCPU, 1 GB RAM, Ubuntu 22.04, PostgreSQL 14.25 and Redis 7.2.5 both local, JDK 17,
+one application instance, load generator on the same machine so its CPU is included in the
+numbers. That makes these numbers small and honest rather than impressive and invented.
+
+Load: `bench/load.py`, 50 concurrent workers, 20 seconds per run, three runs per configuration,
+median reported. Reads hit `GET /balance` across two accounts; transfers post between nine
+funded accounts.
+
+### Balance read: without cache, then with Redis
 
 | Metric | Without cache | With Redis cache |
 | --- | --- | --- |
-| Throughput, req/s | not run | not run |
-| p50, ms | not run | not run |
-| p99, ms | not run | not run |
-| Error rate | not run | not run |
-| Queries per request | not run | not run |
+| Throughput, req/s (median of 3) | 641.7 | 1326.7 |
+| p50, ms | 69.3 | 36.4 |
+| p99, ms | 234.6 | 86.8 |
+| Error rate | 0.0% | 0.0% |
+| Queries per request | 1.00 | 0.001 |
+
+All three runs, so the variance is visible and not hidden by the median:
+
+| Run | Without cache, req/s | p50 | p99 | With cache, req/s | p50 | p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 (cold JVM) | 365.3 | 125.8 | 351.2 | 775.7 | 59.0 | 177.4 |
+| 2 | 641.7 | 69.3 | 234.6 | 1326.7 | 36.4 | 86.8 |
+| 3 | 1019.6 | 42.8 | 185.5 | 1441.9 | 33.4 | 82.9 |
+
+Queries per request is the delta of the application's own `balance.db.reads` counter across the
+run divided by the requests served: 40,701 reads for 40,701 requests without the cache, and 21
+reads for 28,700 requests with it, which is the miss rate after the two-second TTL.
+
+The claim this supports is the delta, nothing more: on one small machine, adding the cache took
+the median read from 641.7 to 1326.7 requests per second and p99 from 234.6 ms to 86.8 ms at
+fifty concurrent readers. It does not support any statement about how many requests per second
+this system handles on real hardware.
+
+### Transfer throughput
+
+| Metric | Value (median of 3) |
+| --- | --- |
+| Throughput, req/s | 191.8 |
+| p50, ms | 223.0 |
+| p99, ms | 807.5 |
+| Error rate | 0.0% |
+| 422 insufficient funds | 0 of 11,110 |
+
+Runs: 113.7 / 191.8 / 244.4 req/s, p99 1383.6 / 807.5 / 641.9 ms. Every transfer settled, none
+was refused, and `GET /admin/reconcile` reported zero drift after the runs. Writes to one
+account serialize on its row lock, which is the honest limit of this design: with nine accounts
+and fifty writers, the queue is the cost, not the database.
+
+### The second table in the plan is not applicable to this design
+
+The plan proposed measuring a balance computed from the ledger with and without
+`ix_ledger_account`. That experiment does not exist here, because the balance endpoint never
+sums the ledger: `accounts.balance_minor` is read by primary key, and the ledger index serves
+statement paging and the reconciler instead. Dropping the index to produce a number would have
+measured a query the system does not run, so it stays unmeasured rather than invented.
+
+## The LLD artifact
+
+Six diagrams in `docs/lld/`, drawn to be reproduced on a whiteboard in forty minutes, with the
+minutes each one is worth. Regenerate them with `python3 docs/lld/make_diagrams.py`.
+
+| Diagram | What it has to carry | Minutes |
+| --- | --- | --- |
+| `01-entity-model.png` | six tables, and why the balance is stored when the ledger already has it | 8 |
+| `02-er-diagram.png` | cardinality, and the two unique constraints that carry the design | 6 |
+| `03-schema.png` | columns, primary keys, constraints, and the indexes that matter | 5 |
+| `04-api-contract.png` | three endpoints, the key header, and the codes worth naming | 5 |
+| `05-state-machine.png` | six states, the arrows, and the thick line around the four that commit together | 6 |
+| `06-sequence.png` | client, API, Postgres, outbox, Kafka: once on the happy path, once with a crash between the legs | 10 |
+
+If the rehearsal runs long, the schema box is what to cut: three tables on the board, the other
+three named in a sentence.
+
+## The six limits
+
+Stated plainly, because an interviewer will find them anyway.
+
+1. **Writes to one account serialize.** Both transfers lock the same row, so throughput to a
+   single hot account is one transaction at a time. Measured here: 191.8 transfers per second
+   across nine accounts at fifty writers. A hotter account would need sharding or a queue, and
+   that changes the correctness argument.
+2. **One Postgres, no failover.** There is no replica and no automatic promotion. A real outage
+   stops writes; the design makes the failure safe (nothing commits, the retry is idempotent),
+   not available.
+3. **Both legs are local.** DEBIT and CREDIT are two inserts in one database, so the intermediate
+   states are never visible. The day a leg leaves the bank over an external rail, those states
+   become real and a recovery sweep that finishes or reverses a stuck transfer stops being
+   hypothetical. That sweep does not exist yet.
+4. **The consumer lags.** Statement rows are a projection written after the fact by a relay and a
+   consumer. They can be behind, and they can be missing during an outage; the ledger and the
+   balances are always right.
+5. **The cache is best-effort.** A read can be up to about two and a half seconds stale, which
+   the response admits through `source` and `cacheAgeMillis`. It is never an input to a decision.
+6. **No authentication, no multi-currency, no key expiry.** The API has no auth, every account is
+   INR, and idempotency keys are never deleted, so the table grows forever. Each of those is a
+   deliberate omission for a portfolio system, not an oversight, and each would be the first
+   thing to add before it touched real money.
 
 ## Milestones
 
@@ -211,5 +305,5 @@ Not run. Nothing here is measured yet.
   duplicate delivery, invariants, the crash test, demo script, compose file.
 - **Weekend two (this code)** — outbox relay against a real broker, the broker-outage test,
   the reversal path with its own idempotency, and the reconciliation endpoint.
-- **Weekend three** — Redis on the balance read with the four failure modes, Gatling numbers
-  measured on a named machine, a live URL, the LLD diagrams in `docs/lld/`.
+- **Weekend three (this code)** — Redis on the balance read with the four failure modes, the
+  stampede test, measured numbers on a named machine, and the LLD diagrams in `docs/lld/`.

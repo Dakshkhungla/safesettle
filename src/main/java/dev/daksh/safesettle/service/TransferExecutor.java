@@ -37,11 +37,14 @@ public class TransferExecutor {
     private final JdbcTemplate jdbc;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<CrashHook> crashHooks;
+    private final BalanceCacheInvalidator cacheInvalidator;
 
-    public TransferExecutor(JdbcTemplate jdbc, ObjectMapper objectMapper, ObjectProvider<CrashHook> crashHooks) {
+    public TransferExecutor(JdbcTemplate jdbc, ObjectMapper objectMapper, ObjectProvider<CrashHook> crashHooks,
+                            BalanceCacheInvalidator cacheInvalidator) {
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
         this.crashHooks = crashHooks;
+        this.cacheInvalidator = cacheInvalidator;
     }
 
     @Transactional
@@ -182,6 +185,7 @@ public class TransferExecutor {
                  where key = ?
                 """, json(response), idempotencyKey);
 
+        cacheInvalidator.evictAfterCommit(requestFrom, requestTo);
         return response;
     }
 

@@ -46,9 +46,9 @@ public abstract class IntegrationTestBase {
         registry.add("spring.datasource.url", TestDatabase::url);
         registry.add("spring.datasource.username", TestDatabase::username);
         registry.add("spring.datasource.password", TestDatabase::password);
-        // Twenty concurrent transfers hold twenty connections while they queue on the account
-        // row lock, so the pool has to be at least as large as the concurrency under test.
-        registry.add("spring.datasource.hikari.maximum-pool-size", () -> "32");
+        // Every test context keeps its pool open for the life of the JVM, so the default stays
+        // small; the concurrency test asks for a bigger one in its own properties.
+        registry.add("spring.datasource.hikari.maximum-pool-size", () -> "12");
         registry.add("spring.datasource.hikari.connection-timeout", () -> "30000");
     }
 
