@@ -29,7 +29,8 @@ Write path    client -> POST /api/v1/transfers -> one Postgres transaction
 Event path    outbox -> relay (FOR UPDATE SKIP LOCKED) -> Kafka transfer-events -> consumer
               (statement rows, ON CONFLICT DO NOTHING)
 
-Read path     GET balance -> Postgres  (Redis in weekend three)
+Read path     GET balance -> Redis (2s TTL, deleted after commit, fails open)
+                           -> Postgres on a miss or a dead cache
 ```
 
 One service, not two. The only honest candidate for a second service is the consumer, and
@@ -193,7 +194,6 @@ executed.
 | Testcontainers path of the suite | no Docker in this environment; the suite ran against a real Postgres 14 instead, same SQL, same assertions |
 | `docker pause` crash variant | needs Docker; the terminate variant covers the crash |
 | A standalone broker in Docker Compose | the compose file starts one, but here Kafka ran in-process through spring-kafka-test, so the compose path itself is unexercised |
-| Every benchmark cell | **not run**. No number in this repo was invented; the table below stays empty until a real run fills it |
 
 ## Benchmarks
 

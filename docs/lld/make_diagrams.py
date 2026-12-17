@@ -19,7 +19,7 @@ def box(ax, x, y, w, h, title, lines, colour=ACCENT):
     ax.text(x + w / 2, y + h - 3, title, ha="center", va="top", fontsize=11,
             color=colour, weight="bold")
     for i, line in enumerate(lines):
-        ax.text(x + 2.2, y + h - 7.5 - i * 3.4, line, ha="left", va="top", fontsize=8.4, color=INK)
+        ax.text(x + 2.2, y + h - 7.2 - i * 3.05, line, ha="left", va="top", fontsize=8.1, color=INK)
 
 def arrow(ax, p1, p2, label="", colour=MUTED, style="-|>", rad=0.0):
     ax.add_patch(FancyArrowPatch(p1, p2, arrowstyle=style, mutation_scale=14,
@@ -36,38 +36,37 @@ def save(fig, name):
 
 # 1. Entity model
 fig, ax = canvas("Entity model: six tables, one of them is the truth")
-box(ax, 3, 55, 28, 33, "accounts", ["id bigint PK", "code text unique", "currency char(3)",
+box(ax, 3, 52, 28, 38, "accounts", ["id bigint PK", "code text unique", "currency char(3)",
     "balance_minor bigint", "overdraft_minor bigint", "CHECK balance >= -overdraft",
-    "", "the balance is a cache of the ledger,", "rebuildable, never the truth"], "#0b6bcb")
-box(ax, 36, 55, 28, 33, "transfers", ["id uuid PK", "from_account_id FK", "to_account_id FK",
+    "", "the balance is a cache of", "the ledger, rebuildable"], "#0b6bcb")
+box(ax, 36, 52, 28, 38, "transfers", ["id uuid PK", "from_account_id FK", "to_account_id FK",
     "amount_minor, currency", "status: six states", "reversal_of uuid unique",
     "settled_at", "", "one row per intent"], "#0b6bcb")
-box(ax, 69, 55, 28, 33, "ledger_entries", ["id bigserial PK", "transfer_id FK", "account_id FK",
+box(ax, 69, 52, 28, 38, "ledger_entries", ["id bigserial PK", "transfer_id FK", "account_id FK",
     "direction DEBIT/CREDIT", "amount_minor, currency", "balance_after bigint",
     "UNIQUE(transfer, account, direction)", "", "the truth about money"], "#1a7f37")
 box(ax, 3, 12, 28, 33, "idempotency_keys", ["key text PK", "request_hash", "transfer_id uuid unique",
-    "response_status", "response_body jsonb", "", "commits with the transfer,", "so there is no",
-    "in-progress state"], "#8250df")
-box(ax, 36, 12, 28, 33, "outbox", ["id bigserial PK", "transfer_id FK", "event_type",
+    "response_status", "response_body jsonb", "", "commits with the transfer:", "no in-progress state"], "#8250df")
+box(ax, 36, 6, 28, 38, "outbox", ["id bigserial PK", "transfer_id FK", "event_type",
     "payload jsonb", "published_at", "", "partial index on unpublished", "rows only"], "#8250df")
-box(ax, 69, 12, 28, 33, "statement_entries", ["PRIMARY KEY", "  (transfer_id, account_id)",
+box(ax, 69, 6, 28, 38, "statement_entries", ["PRIMARY KEY", "  (transfer_id, account_id)",
     "direction", "amount_minor", "booked_at", "", "the consumer's projection,", "deduped by its key"], "#8250df")
 save(fig, "01-entity-model.png")
 
 # 2. ER
 fig, ax = canvas("ER: cardinality, and the two unique constraints that carry the design")
-box(ax, 8, 60, 24, 22, "accounts", ["id, code, currency", "balance_minor, overdraft_minor"], "#0b6bcb")
-box(ax, 42, 60, 24, 22, "transfers", ["id uuid, status", "amount, currency"], "#0b6bcb")
-box(ax, 76, 60, 20, 22, "ledger_entries", ["transfer_id, account_id", "direction, amount"], "#1a7f37")
-box(ax, 8, 16, 24, 22, "idempotency_keys", ["key, transfer_id UNIQUE"], "#8250df")
-box(ax, 42, 16, 24, 22, "outbox", ["transfer_id"], "#8250df")
-box(ax, 76, 16, 20, 22, "statement_entries", ["PK (transfer_id, account_id)"], "#8250df")
-arrow(ax, (32, 71), (42, 71), "1 : N  from/to")
-arrow(ax, (66, 71), (76, 71), "1 : 2")
-arrow(ax, (32, 27), (42, 27), "1 : 1  unique")
-arrow(ax, (66, 27), (76, 27), "1 : 2  ON CONFLICT")
-arrow(ax, (20, 60), (20, 38), "1 : N")
-ax.text(50, 4, "one_leg_per_account UNIQUE (transfer_id, account_id, direction)   |   "
+box(ax, 4, 58, 24, 22, "accounts", ["id, code, currency", "balance_minor, overdraft_minor"], "#0b6bcb")
+box(ax, 38, 58, 24, 22, "transfers", ["id uuid, status", "amount, currency"], "#0b6bcb")
+box(ax, 72, 58, 24, 22, "ledger_entries", ["transfer_id, account_id", "direction, amount"], "#1a7f37")
+box(ax, 4, 16, 24, 22, "idempotency_keys", ["key, request_hash", "transfer_id UNIQUE"], "#8250df")
+box(ax, 38, 16, 24, 22, "outbox", ["transfer_id", "published_at"], "#8250df")
+box(ax, 72, 16, 24, 22, "statement_entries", ["PK (transfer_id, account_id)", "no foreign key"], "#8250df")
+arrow(ax, (28, 69), (38, 69), "1 : N")
+arrow(ax, (62, 69), (72, 69), "1 : 2")
+arrow(ax, (46, 58), (20, 38), "1 : 1  unique transfer_id", rad=0.15)
+arrow(ax, (50, 58), (50, 38), "1 : 1  per settled transfer")
+ax.text(84, 8, "the consumer's projection, not a foreign key", ha="center", fontsize=8.6, color=MUTED)
+ax.text(50, 3, "one_leg_per_account UNIQUE (transfer_id, account_id, direction)   |   "
                "idempotency_keys.transfer_id UNIQUE", ha="center", fontsize=9, color=WARN)
 save(fig, "02-er-diagram.png")
 
@@ -136,8 +135,8 @@ for i, (name, desc) in enumerate([("INITIATED", "row written"), ("DEBITED", "deb
         arrow(ax, (xs[i - 1] + 10, 70), (xs[i] - 10, 70))
 ax.add_patch(FancyBboxPatch((2, 56), 96, 26, boxstyle="round,pad=0.4,rounding_size=1.5",
                             fill=False, linewidth=3.0, edgecolor=WARN, linestyle="--"))
-ax.text(50, 54, "one Postgres transaction: nothing outside can see these four in progress",
-        ha="center", fontsize=9, color=WARN)
+ax.text(50, 87, "one Postgres transaction: nothing outside can see these four in progress",
+        ha="center", fontsize=9.5, color=WARN)
 box(ax, 14, 22, 24, 16, "FAILED", ["terminal, failure_code set", "money did not move"], MUTED)
 box(ax, 62, 22, 24, 16, "REVERSED", ["terminal, reached by a", "second compensating transfer"], MUTED)
 arrow(ax, (14, 62), (26, 38), "any pre-SETTLED", rad=-0.2)
