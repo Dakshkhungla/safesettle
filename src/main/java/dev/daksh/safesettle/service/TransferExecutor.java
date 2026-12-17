@@ -52,33 +52,84 @@ public class TransferExecutor {
         if (request.amountMinor() <= 0) {
             throw new InvalidTransferException("amountMinor must be positive");
         }
-        String currency = request.currency().toUpperCase();
+        return settle(idempotencyKey, requestHash, request.fromAccountId(), request.toAccountId(),
+                request.amountMinor(), request.currency().toUpperCase(), null);
+    }
+
+    /**
+     * A reversal is a second transaction, not a deleted row: a compensating transfer with
+     * reversal_of set, and the original marked REVERSED. The pair stays visible in the ledger,
+     * which is the whole point of an audit trail.
+     */
+    @Transactional
+    public TransferResponse reverse(UUID originalId, String idempotencyKey, String requestHash) {
+        List<Map<String, Object>> originals = jdbc.queryForList("""
+                select id, from_account_id, to_account_id, amount_minor, currency, status, reversal_of
+                  from transfers where id = ? for update
+                """, originalId);
+        if (originals.isEmpty()) {
+            throw new TransferNotFoundException(originalId);
+        }
+        Map<String, Object> original = originals.get(0);
+        String status = (String) original.get("status");
+        if ("REVERSED".equals(status)) {
+            throw new AlreadyReversedException(originalId);
+        }
+        if (!"SETTLED".equals(status)) {
+            throw new InvalidTransferException("transfer " + originalId + " is " + status + ", only SETTLED can be reversed");
+        }
+        if (original.get("reversal_of") != null) {
+            throw new InvalidTransferException("transfer " + originalId + " is itself a reversal and cannot be reversed");
+        }
+
+        long originalFrom = ((Number) original.get("from_account_id")).longValue();
+        long originalTo = ((Number) original.get("to_account_id")).longValue();
+        long amount = ((Number) original.get("amount_minor")).longValue();
+        String currency = ((String) original.get("currency")).trim();
+
+        TransferResponse reversal = settle(idempotencyKey, requestHash, originalTo, originalFrom,
+                amount, currency, originalId);
+
+        // Guarded, so a concurrent second reversal fails loudly instead of double-refunding.
+        int marked = jdbc.update("update transfers set status = 'REVERSED' where id = ? and status = 'SETTLED'",
+                originalId);
+        if (marked != 1) {
+            throw new IllegalStateException("transfer " + originalId + " was not SETTLED when the reversal committed");
+        }
+        return reversal;
+    }
+
+    private TransferResponse settle(String idempotencyKey, String requestHash, Long fromAccountId,
+                                    Long toAccountId, long amountMinor, String currency, UUID reversalOf) {
+        long requestFrom = fromAccountId;
+        long requestTo = toAccountId;
+        long requestAmount = amountMinor;
 
         // Lock both accounts first, in id order, before anything else touches them. Two
         // transfers between the same pair queue here instead of deadlocking, and an unknown
         // account is a 404 before a single row is written.
-        long firstId = Math.min(request.fromAccountId(), request.toAccountId());
-        long secondId = Math.max(request.fromAccountId(), request.toAccountId());
+        long firstId = Math.min(requestFrom, requestTo);
+        long secondId = Math.max(requestFrom, requestTo);
         Map<String, Object> first = lockAccount(firstId);
         Map<String, Object> second = lockAccount(secondId);
-        Map<String, Object> from = firstId == request.fromAccountId() ? first : second;
-        Map<String, Object> to = firstId == request.fromAccountId() ? second : first;
+        Map<String, Object> from = firstId == requestFrom ? first : second;
+        Map<String, Object> to = firstId == requestFrom ? second : first;
 
-        requireCurrency(from, currency, request.fromAccountId());
-        requireCurrency(to, currency, request.toAccountId());
+        requireCurrency(from, currency, requestFrom);
+        requireCurrency(to, currency, requestTo);
 
         long available = ((Number) from.get("balance_minor")).longValue()
                 + ((Number) from.get("overdraft_minor")).longValue();
-        if (available < request.amountMinor()) {
-            throw new InsufficientFundsException(request.fromAccountId(),
-                    ((Number) from.get("balance_minor")).longValue(), request.amountMinor());
+        if (available < requestAmount) {
+            throw new InsufficientFundsException(requestFrom,
+                    ((Number) from.get("balance_minor")).longValue(), requestAmount);
         }
 
         UUID transferId = UUID.randomUUID();
         jdbc.update("""
-                insert into transfers (id, from_account_id, to_account_id, amount_minor, currency, status)
-                values (?, ?, ?, ?, ?, 'INITIATED')
-                """, transferId, request.fromAccountId(), request.toAccountId(), request.amountMinor(), currency);
+                insert into transfers (id, from_account_id, to_account_id, amount_minor, currency, status, reversal_of)
+                values (?, ?, ?, ?, ?, 'INITIATED', ?)
+                """, transferId, requestFrom, requestTo, requestAmount, currency, reversalOf);
 
         // Claim the key before any money moves. A duplicate request blocks on this primary key
         // until the first transaction commits, then fails and is answered from the stored body.
@@ -91,17 +142,17 @@ public class TransferExecutor {
         int debited = jdbc.update("""
                 update accounts set balance_minor = balance_minor - ?
                  where id = ? and balance_minor - ? >= -overdraft_minor
-                """, request.amountMinor(), request.fromAccountId(), request.amountMinor());
+                """, requestAmount, requestFrom, requestAmount);
         if (debited != 1) {
-            throw new InsufficientFundsException(request.fromAccountId(),
-                    ((Number) from.get("balance_minor")).longValue(), request.amountMinor());
+            throw new InsufficientFundsException(requestFrom,
+                    ((Number) from.get("balance_minor")).longValue(), requestAmount);
         }
-        long fromBalanceAfter = balanceOf(request.fromAccountId());
+        long fromBalanceAfter = balanceOf(requestFrom);
         jdbc.update("""
                 insert into ledger_entries (transfer_id, account_id, direction, amount_minor, currency, balance_after)
                 values (?, ?, ?, ?, ?, ?)
-                """, transferId, request.fromAccountId(), EntryDirection.DEBIT.name(),
-                request.amountMinor(), currency, fromBalanceAfter);
+                """, transferId, requestFrom, EntryDirection.DEBIT.name(),
+                requestAmount, currency, fromBalanceAfter);
         transition(transferId, TransferStatus.INITIATED, TransferStatus.DEBITED);
 
         // Seam for the crash test: the transaction is now open with the debit written and the
@@ -111,13 +162,13 @@ public class TransferExecutor {
         jdbc.update("""
                 update accounts set balance_minor = balance_minor + ?
                  where id = ?
-                """, request.amountMinor(), request.toAccountId());
-        long toBalanceAfter = balanceOf(request.toAccountId());
+                """, requestAmount, requestTo);
+        long toBalanceAfter = balanceOf(requestTo);
         jdbc.update("""
                 insert into ledger_entries (transfer_id, account_id, direction, amount_minor, currency, balance_after)
                 values (?, ?, ?, ?, ?, ?)
-                """, transferId, request.toAccountId(), EntryDirection.CREDIT.name(),
-                request.amountMinor(), currency, toBalanceAfter);
+                """, transferId, requestTo, EntryDirection.CREDIT.name(),
+                requestAmount, currency, toBalanceAfter);
         transition(transferId, TransferStatus.DEBITED, TransferStatus.CREDITED);
         transition(transferId, TransferStatus.CREDITED, TransferStatus.SETTLED);
 

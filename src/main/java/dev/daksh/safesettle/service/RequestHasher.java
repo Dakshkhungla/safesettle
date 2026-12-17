@@ -18,12 +18,20 @@ final class RequestHasher {
     private RequestHasher() {
     }
 
+    static String hashReverse(java.util.UUID transferId) {
+        return sha256("reverse|" + transferId.toString().toLowerCase(Locale.ROOT));
+    }
+
     static String hash(TransferRequest request) {
         String canonical = String.join("|",
                 String.valueOf(request.fromAccountId()),
                 String.valueOf(request.toAccountId()),
                 Long.toString(request.amountMinor()),
                 request.currency().toUpperCase(Locale.ROOT));
+        return sha256(canonical);
+    }
+
+    private static String sha256(String canonical) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             return HexFormat.of().formatHex(digest.digest(canonical.getBytes(StandardCharsets.UTF_8)));

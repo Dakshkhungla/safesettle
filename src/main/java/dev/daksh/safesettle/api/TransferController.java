@@ -41,6 +41,22 @@ public class TransferController {
         return ResponseEntity.ok(outcome.body());
     }
 
+    /**
+     * Reverses a settled transfer with a compensating transfer. 201 on success, 200 on a
+     * replay of the same key, 409 when it was already reversed, 404 when it does not exist.
+     */
+    @PostMapping("/{transferId}/reverse")
+    public ResponseEntity<TransferResponse> reverse(
+            @PathVariable UUID transferId,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+        TransferOutcome outcome = transferService.reverse(transferId, idempotencyKey);
+        if (outcome.status() == 201) {
+            return ResponseEntity.created(URI.create("/api/v1/transfers/" + outcome.body().id()))
+                    .body(outcome.body());
+        }
+        return ResponseEntity.ok(outcome.body());
+    }
+
     @GetMapping("/{transferId}")
     public ResponseEntity<TransferResponse> get(@PathVariable UUID transferId) {
         return ResponseEntity.ok(transferService.get(transferId));

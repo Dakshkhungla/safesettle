@@ -1,6 +1,7 @@
 package dev.daksh.safesettle.api;
 
 import dev.daksh.safesettle.service.AccountNotFoundException;
+import dev.daksh.safesettle.service.AlreadyReversedException;
 import dev.daksh.safesettle.service.IdempotencyConflictException;
 import dev.daksh.safesettle.service.InsufficientFundsException;
 import dev.daksh.safesettle.service.InvalidTransferException;
@@ -39,6 +40,11 @@ public class ApiExceptionHandler {
     @ExceptionHandler(IdempotencyConflictException.class)
     public ResponseEntity<ErrorResponse> keyReused(IdempotencyConflictException e) {
         return error(HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_REUSED", e.getMessage());
+    }
+
+    @ExceptionHandler(AlreadyReversedException.class)
+    public ResponseEntity<ErrorResponse> alreadyReversed(AlreadyReversedException e) {
+        return error(HttpStatus.CONFLICT, "ALREADY_REVERSED", e.getMessage());
     }
 
     @ExceptionHandler(InsufficientFundsException.class)

@@ -53,7 +53,8 @@ public class TransferService {
         }
 
         try {
-            return attempt(idempotencyKey, requestHash, request);
+            return attempt(idempotencyKey, requestHash,
+                    () -> executor.execute(idempotencyKey, requestHash, request));
         } catch (DataIntegrityViolationException e) {
             // A concurrent duplicate won the key. Its transaction may still be committing, so
             // look for the row briefly rather than failing a request that did move money once.
@@ -73,17 +74,45 @@ public class TransferService {
      * client should see. The whole transaction rolled back, so the retry is safe, and the key
      * makes it safe even if the first attempt had actually committed.
      */
-    private TransferOutcome attempt(String idempotencyKey, String requestHash, TransferRequest request) {
+    private TransferOutcome attempt(String idempotencyKey, String requestHash,
+                                    java.util.function.Supplier<TransferResponse> work) {
         PessimisticLockingFailureException last = null;
         for (int attempt = 1; attempt <= LOCK_ATTEMPTS; attempt++) {
             try {
-                return new TransferOutcome(executor.execute(idempotencyKey, requestHash, request), 201, false);
+                return new TransferOutcome(work.get(), 201, false);
             } catch (PessimisticLockingFailureException e) {
                 last = e;
                 sleep(20L * attempt);
             }
         }
         throw last;
+    }
+
+    /** Reversal of a settled transfer: a compensating transfer, never a deleted row. */
+    public TransferOutcome reverse(UUID transferId, String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new InvalidTransferException("Idempotency-Key header is required");
+        }
+        String requestHash = RequestHasher.hashReverse(transferId);
+
+        Optional<IdempotencyKey> alreadyUsed = keys.findById(idempotencyKey);
+        if (alreadyUsed.isPresent()) {
+            return replay(alreadyUsed.get(), requestHash);
+        }
+
+        try {
+            return attempt(idempotencyKey, requestHash,
+                    () -> executor.reverse(transferId, idempotencyKey, requestHash));
+        } catch (DataIntegrityViolationException e) {
+            for (int attempt = 0; attempt < REPLAY_ATTEMPTS; attempt++) {
+                Optional<IdempotencyKey> row = keys.findById(idempotencyKey);
+                if (row.isPresent()) {
+                    return replay(row.get(), requestHash);
+                }
+                sleep(REPLAY_BACKOFF_MILLIS);
+            }
+            throw e;
+        }
     }
 
     public TransferResponse get(UUID transferId) {

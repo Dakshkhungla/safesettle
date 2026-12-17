@@ -17,7 +17,8 @@ Java 17, Spring Boot 3.3, Postgres, one Kafka topic, Redis, one compose file. Mo
 | The same message is delivered twice | Kafka delivers at least once, so the effect is idempotent at the boundary: `statement_entries` is keyed `(transfer_id, account_id)` and inserts `ON CONFLICT DO NOTHING` | `DuplicateDeliveryTest` |
 | Two transfers leave the same account at once | Both requests lock the two account rows `FOR UPDATE` in id order, so they queue instead of deadlocking, and the funds check reads a locked row | `ConcurrencyTest.noDoubleSpend`, `ConcurrencyTest.bothDirections` |
 | A retry after a timeout moves the money twice | The `Idempotency-Key` row commits in the same transaction as the transfer and stores the response, so a retry gets the stored body back with `replayed: true` | `ConcurrencyTest.sameKeyTwentyTimes`, `TransferApiTest.replay` |
-| Kafka is down for ten minutes | Nothing in the money path touches Kafka. The transfer commits with its outbox row; the relay drains later | relay written, **not run here** (no broker in this environment) |
+| Kafka is down for ten minutes | Nothing in the money path touches Kafka. The transfer commits with its outbox row; the relay drains when the broker returns | `KafkaOutboxTest.outboxSurvivesBrokerOutage` (chaos) |
+| A settled transfer has to be undone | A reversal is a second transaction: a compensating transfer with `reversal_of` set, and the original marked `REVERSED`. Nothing is deleted | `ReversalTest` (5 tests) |
 
 ## Architecture
 
@@ -92,6 +93,12 @@ POST /api/v1/transfers          Idempotency-Key: <uuid>
 ```
 
 ```
+POST /api/v1/transfers/{id}/reverse   Idempotency-Key: <uuid>, no body
+  201  the compensating transfer, settled; the original is now REVERSED
+  200  a retry of the same key: the same reversal, replayed: true
+  409  ALREADY_REVERSED: a settled transfer can be reversed once
+  404  unknown transfer
+
 GET /api/v1/transfers/{id}
 GET /api/v1/accounts/{id}/balance     { accountId, balanceMinor, currency, asOf, source, cacheAgeMillis }
 GET /admin/reconcile                  drifted accounts with both numbers, and the invariants
@@ -134,6 +141,11 @@ count checked, so a double transition fails loudly instead of overwriting.
 `DuplicateDeliveryTest` calls the listener twice with the same payload, which is exactly what a
 redelivery does, and asserts two statement rows, not four.
 
+`KafkaOutboxTest.outboxSurvivesBrokerOutage` (also tagged `chaos`) stops a real broker, posts 20
+transfers while it is down, and asserts what the design claims: all 20 return 201, the outbox
+holds 20 unpublished rows, the consumer has written nothing. It then restarts the broker and
+asserts the outbox drains to zero with 40 statement rows and no duplicated legs.
+
 ## How to run it
 
 ```
@@ -163,8 +175,11 @@ executed.
 
 | What | Result |
 | --- | --- |
-| `mvn verify` fast suite, 16 tests, against a real PostgreSQL 14.25 server | **16 passed, 0 failed** |
+| `mvn verify` fast suite, 22 tests, against a real PostgreSQL 14.25 server | **22 passed, 0 failed** |
+| `mvn -Pchaos test`: crash between the legs, and the broker outage | **2 passed, 0 failed** |
+| `KafkaOutboxTest.outboxDrains`, a real in-process Kafka broker | **passed**: outbox drained, 20 statement rows from 10 transfers |
 | `CrashBetweenLegsTest` with `pg_terminate_backend` between the legs | **1 passed**: nothing survived, retry with the same key created one transfer |
+| `ReversalTest`, 5 tests | **5 passed**: balances restored, both transfers in the ledger, second reversal refused |
 | `demo.sh` against a running instance on a real Postgres | **PASS**: 500000 -> 475000, replay returned the same transfer id with `replayed: true` |
 | `GET /admin/reconcile` after the demo | **healthy: true**, no drifted accounts, debits 625000 = credits 625000 |
 
@@ -173,8 +188,8 @@ executed.
 | What | Why not |
 | --- | --- |
 | Testcontainers path of the suite | no Docker in this environment; the suite ran against a real Postgres 14 instead, same SQL, same assertions |
-| `OutboxRelay` publishing to Kafka, and the Kafka-down-for-ten-minutes test | no broker available here; the relay and the consumer are written, and the consumer's idempotency is tested directly |
 | `docker pause` crash variant | needs Docker; the terminate variant covers the crash |
+| A standalone broker in Docker Compose | the compose file starts one, but here Kafka ran in-process through spring-kafka-test, so the compose path itself is unexercised |
 | Redis cache and its stampede test | weekend three, not written yet; `GET balance` reports `source: "DB"` and `cacheAgeMillis: 0` so it never pretends otherwise |
 | Every benchmark cell | **not run**. No number in this repo was invented; the table below stays empty until a real run fills it |
 
@@ -194,7 +209,7 @@ Not run. Nothing here is measured yet.
 
 - **Weekend one (this code)** — runnable transfer path, no double spend, idempotency,
   duplicate delivery, invariants, the crash test, demo script, compose file.
-- **Weekend two** — outbox relay against a real broker, Kafka-down test, the pause variant,
-  reversal path, reconciliation endpoint on a schedule.
+- **Weekend two (this code)** — outbox relay against a real broker, the broker-outage test,
+  the reversal path with its own idempotency, and the reconciliation endpoint.
 - **Weekend three** — Redis on the balance read with the four failure modes, Gatling numbers
   measured on a named machine, a live URL, the LLD diagrams in `docs/lld/`.
