@@ -1,0 +1,200 @@
+# Safesettle
+
+A transfer engine that cannot double-spend or lose money when the database dies mid-transfer.
+
+Two accounts, one transfer, one rule: every rupee debited is credited somewhere. The system
+stays correct when the process dies between the two legs, when a message is delivered twice,
+and when two transfers leave the same account at the same instant.
+
+Java 17, Spring Boot 3.3, Postgres, one Kafka topic, Redis, one compose file. Money is a
+`bigint` in minor units everywhere: no floats, no doubles, no decimal column without a scale.
+
+## What it proves, and where the proof is
+
+| The question an interviewer asks | The answer | The test that proves it |
+| --- | --- | --- |
+| The process dies between the debit and the credit | There is no between: both legs are two inserts in one Postgres transaction, so a crash applies the whole transfer or none of it | `CrashBetweenLegsTest.crashBetweenLegsLeavesNothingBehind` (chaos) |
+| The same message is delivered twice | Kafka delivers at least once, so the effect is idempotent at the boundary: `statement_entries` is keyed `(transfer_id, account_id)` and inserts `ON CONFLICT DO NOTHING` | `DuplicateDeliveryTest` |
+| Two transfers leave the same account at once | Both requests lock the two account rows `FOR UPDATE` in id order, so they queue instead of deadlocking, and the funds check reads a locked row | `ConcurrencyTest.noDoubleSpend`, `ConcurrencyTest.bothDirections` |
+| A retry after a timeout moves the money twice | The `Idempotency-Key` row commits in the same transaction as the transfer and stores the response, so a retry gets the stored body back with `replayed: true` | `ConcurrencyTest.sameKeyTwentyTimes`, `TransferApiTest.replay` |
+| Kafka is down for ten minutes | Nothing in the money path touches Kafka. The transfer commits with its outbox row; the relay drains later | relay written, **not run here** (no broker in this environment) |
+
+## Architecture
+
+```
+Write path    client -> POST /api/v1/transfers -> one Postgres transaction
+              (transfer row, 2 ledger rows, 2 balances, idempotency row, outbox row)
+
+Event path    outbox -> relay (FOR UPDATE SKIP LOCKED) -> Kafka transfer-events -> consumer
+              (statement rows, ON CONFLICT DO NOTHING)
+
+Read path     GET balance -> Postgres  (Redis in weekend three)
+```
+
+One service, not two. The only honest candidate for a second service is the consumer, and
+splitting it would put a network hop inside the exact thing this project is about: an atomic
+state change and its event. Two databases would mean a distributed transaction, a harder and
+different project that would bury the crash story instead of proving it. If asked why not
+microservices: name the consumer boundary, say what cutting it costs (a dedupe table and a
+saga), and say it was not cut because one transaction is the stronger correctness argument.
+
+**Kafka is not in the money path.** Debit and credit are one Postgres transaction. The outbox
+carries the event. That is what makes the three failure stories true instead of decorative.
+
+## Data model
+
+`src/main/resources/db/migration/V1__schema.sql` is the schema, as DDL.
+
+- `accounts` — `id bigint identity`, `code` unique, `currency char(3)`, `balance_minor`,
+  `overdraft_minor`, and `CHECK (balance_minor >= -overdraft_minor)`: no overdraft unless a row
+  says so, enforced by the database even if application logic is bypassed.
+- `transfers` — `id uuid`, from/to, amount, currency, six-state `status`
+  (`INITIATED, DEBITED, CREDITED, SETTLED, FAILED, REVERSED`), `failure_code`, `reversal_of`,
+  `settled_at`. `two_different_accounts`, `failure_has_code`, `settled_has_time` as constraints.
+- `ledger_entries` — one row per leg, `direction` DEBIT/CREDIT, `balance_after`, and
+  `UNIQUE (transfer_id, account_id, direction)`: the double-spend guard at the storage layer.
+- `idempotency_keys` — `key` primary key, `request_hash`, `transfer_id` unique, and the stored
+  `response_status` / `response_body`.
+- `outbox` — the event row, written in the money transaction.
+- `statement_entries` — the consumer's projection, `PRIMARY KEY (transfer_id, account_id)`.
+
+Indexes, and the query each one serves:
+
+| Index | Serves | Why this shape |
+| --- | --- | --- |
+| `accounts` primary key | `GET balance`, and the `SELECT ... FOR UPDATE` in every transfer | the lock is a PK lookup, so holding two rows costs almost nothing |
+| `accounts.code` unique | seed script and lookup by code | stops two accounts sharing a code |
+| `transfers` primary key | `GET /transfers/{id}`, and the row a reversal locks | |
+| `idempotency_keys` primary key | the retry lookup; concurrent duplicates queue on it | |
+| `idempotency_keys.transfer_id` unique | finds the key behind a transfer when debugging a double charge | |
+| `ix_ledger_account (account_id, id)` | statement paging per account, newest first | `id` is monotonic, so the composite gives time order without a sort column |
+| `ix_ledger_transfer (transfer_id)` | the reconciler's per-transfer check, reversal lookup | |
+| `one_leg_per_account` unique | turns a double post into a constraint failure, not a silent second debit | |
+| `ix_outbox_unpublished`, partial on `id WHERE published_at IS NULL` | the relay's scan | partial keeps the index the size of the backlog, not of history |
+| `ix_transfers_open`, partial on non-terminal states | the stuck-transfer sweep | settled rows never enter it |
+
+Two indexes deliberately not added: none on `transfers` by account (account history is the
+ledger, which is the only authoritative table), and no full index on `outbox.published_at`.
+
+## API
+
+```
+POST /api/v1/transfers          Idempotency-Key: <uuid>
+{ "fromAccountId": 1, "toAccountId": 2, "amountMinor": 25000, "currency": "INR" }
+
+201 Created   new transfer, settled in the same request
+200 OK        retry of a committed key: stored body, replayed: true
+400           malformed body, amount not positive, same account both sides, missing key
+404           unknown transfer id, or unknown account on either side
+409           IDEMPOTENCY_KEY_REUSED: the key exists with a different body
+422           INSUFFICIENT_FUNDS: nothing written, key not stored, retry is allowed
+503           Postgres unreachable or the transaction died mid-flight; nothing committed
+```
+
+```
+GET /api/v1/transfers/{id}
+GET /api/v1/accounts/{id}/balance     { accountId, balanceMinor, currency, asOf, source, cacheAgeMillis }
+GET /admin/reconcile                  drifted accounts with both numbers, and the invariants
+```
+
+Errors are `{ "code", "message", "traceId" }`.
+
+The key is honoured like this: the client sends a key once per attempt, not per HTTP call. The
+server hashes the canonical body and writes the transfer, its legs, its balances, its outbox
+row and the key row in one transaction. A retry finds the key and returns the stored body. A
+concurrent duplicate blocks on the key's primary key until the first commits, then is answered
+from the stored body. A key reused with a different body is a 409, because the honest answer to
+"did my 250 rupee transfer go through" is not "here is the 900 rupee one".
+
+## Correctness rules, as tests
+
+`InvariantChecker` runs the SQL after every test in the suite, so a broken test fails even when
+its own assertions pass:
+
+1. debits equal credits, per currency — `InvariantChecker`, every test
+2. every stored balance equals the sum of its ledger legs — same, plus `TransferApiTest.reconciliationFindsDrift`
+3. no balance below its floor — schema `CHECK`, plus `TransferApiTest.insufficientFunds`
+4. one key, one transfer — `ConcurrencyTest.sameKeyTwentyTimes`
+5. every transfer ends in exactly one terminal state — the guarded transitions, checked by `InvariantChecker`
+6. two legs, one each way, same amount — `InvariantChecker`
+
+Every status change is `UPDATE ... WHERE id = ? AND status = <expected>` with the affected row
+count checked, so a double transition fails loudly instead of overwriting.
+
+## The chaos test
+
+`CrashBetweenLegsTest` (tagged `chaos`, run with `mvn -Pchaos test`):
+
+1. a test-only `CrashHook` parks the transaction after the DEBIT leg is written and before the CREDIT leg
+2. the test waits for the latch, and first proves the debit is invisible to another session
+3. it kills every backend of the test database with `pg_terminate_backend`
+4. the client gets a 5xx it can retry; the database holds no transfer, no ledger row, no key, and unchanged balances
+5. the retry with the same key creates exactly one transfer
+
+`DuplicateDeliveryTest` calls the listener twice with the same payload, which is exactly what a
+redelivery does, and asserts two statement rows, not four.
+
+## How to run it
+
+```
+docker compose up -d
+./demo.sh
+```
+
+`demo.sh` prints both balances, moves 250 rupees, prints them again, repeats the identical call
+with the same key, and fails loudly if the second call returns a different transfer.
+
+Tests:
+
+```
+mvn test          # fast suite, excludes chaos
+mvn -Pchaos test  # the crash test
+```
+
+The suite runs against Testcontainers Postgres 16 by default. If `LEDGER_TEST_DB_URL` is set it
+uses that database instead, which is how it was run below.
+
+## What actually ran, and what did not
+
+This matters more than the rest of the README. Nothing below is reported as passing unless it
+executed.
+
+**Ran for real**
+
+| What | Result |
+| --- | --- |
+| `mvn verify` fast suite, 16 tests, against a real PostgreSQL 14.25 server | **16 passed, 0 failed** |
+| `CrashBetweenLegsTest` with `pg_terminate_backend` between the legs | **1 passed**: nothing survived, retry with the same key created one transfer |
+| `demo.sh` against a running instance on a real Postgres | **PASS**: 500000 -> 475000, replay returned the same transfer id with `replayed: true` |
+| `GET /admin/reconcile` after the demo | **healthy: true**, no drifted accounts, debits 625000 = credits 625000 |
+
+**Written but not run here**
+
+| What | Why not |
+| --- | --- |
+| Testcontainers path of the suite | no Docker in this environment; the suite ran against a real Postgres 14 instead, same SQL, same assertions |
+| `OutboxRelay` publishing to Kafka, and the Kafka-down-for-ten-minutes test | no broker available here; the relay and the consumer are written, and the consumer's idempotency is tested directly |
+| `docker pause` crash variant | needs Docker; the terminate variant covers the crash |
+| Redis cache and its stampede test | weekend three, not written yet; `GET balance` reports `source: "DB"` and `cacheAgeMillis: 0` so it never pretends otherwise |
+| Every benchmark cell | **not run**. No number in this repo was invented; the table below stays empty until a real run fills it |
+
+## Benchmarks
+
+Not run. Nothing here is measured yet.
+
+| Metric | Without cache | With Redis cache |
+| --- | --- | --- |
+| Throughput, req/s | not run | not run |
+| p50, ms | not run | not run |
+| p99, ms | not run | not run |
+| Error rate | not run | not run |
+| Queries per request | not run | not run |
+
+## Milestones
+
+- **Weekend one (this code)** — runnable transfer path, no double spend, idempotency,
+  duplicate delivery, invariants, the crash test, demo script, compose file.
+- **Weekend two** — outbox relay against a real broker, Kafka-down test, the pause variant,
+  reversal path, reconciliation endpoint on a schedule.
+- **Weekend three** — Redis on the balance read with the four failure modes, Gatling numbers
+  measured on a named machine, a live URL, the LLD diagrams in `docs/lld/`.

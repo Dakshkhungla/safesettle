@@ -1,0 +1,50 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: safesettle
+  datasource:
+    url: ${LEDGER_DB_URL:jdbc:postgresql://127.0.0.1:5433/ledger}
+    username: ${LEDGER_DB_USER:postgres}
+    password: ${LEDGER_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${LEDGER_DB_POOL:20}
+      connection-timeout: 10000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none   # Flyway owns the schema; char(3) and jsonb columns make Hibernate validation noisy
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:9092}
+    producer:
+      properties:
+        enable.idempotence: true
+    consumer:
+      group-id: ledger-statement-projector
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+
+ledger:
+  kafka:
+    # The broker is not in the money path. With this off the service runs, transfers settle,
+    # and the outbox keeps the events until a relay is enabled.
+    relay-enabled: ${LEDGER_KAFKA_RELAY_ENABLED:false}
+    consumer-enabled: ${LEDGER_KAFKA_CONSUMER_ENABLED:false}
+    topic: transfer-events
+  outbox:
+    relay-interval-ms: 2000
+    batch-size: 100
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
