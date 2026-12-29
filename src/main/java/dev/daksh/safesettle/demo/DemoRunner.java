@@ -12,7 +12,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -67,6 +69,9 @@ public class DemoRunner {
     private final InvariantChecker invariants;
     private final DemoSignal signal;
     private final ObjectMapper objectMapper;
+    private final ObjectProvider<KafkaTemplate<String, String>> kafka;
+    private final String topic;
+    private final boolean relayEnabled;
 
     private final String dbUrl;
     private final String dbUser;
@@ -95,6 +100,9 @@ public class DemoRunner {
                       InvariantChecker invariants,
                       DemoSignal signal,
                       ObjectMapper objectMapper,
+                      ObjectProvider<KafkaTemplate<String, String>> kafka,
+                      @Value("${ledger.kafka.topic:transfer-events}") String topic,
+                      @Value("${ledger.kafka.relay-enabled:false}") boolean relayEnabled,
                       @Value("${spring.datasource.url}") String dbUrl,
                       @Value("${spring.datasource.username}") String dbUser,
                       @Value("${spring.datasource.password:}") String dbPassword,
@@ -105,6 +113,9 @@ public class DemoRunner {
         this.invariants = invariants;
         this.signal = signal;
         this.objectMapper = objectMapper;
+        this.kafka = kafka;
+        this.topic = topic;
+        this.relayEnabled = relayEnabled;
         this.dbUrl = dbUrl;
         this.dbUser = dbUser;
         this.dbPassword = dbPassword;
@@ -265,6 +276,8 @@ public class DemoRunner {
                             : "The retry did not settle exactly once. The numbers below are the evidence.",
                     afterRetry);
 
+            boolean eventLanded = relayEnabled && retry.response != null && brokerSteps(run, retry.response.id());
+
             List<Map<String, Object>> drift = reconciliation.driftedAccounts();
             List<String> violations = invariants.violations();
             boolean clean = drift.isEmpty() && violations.isEmpty();
@@ -278,6 +291,7 @@ public class DemoRunner {
             run.status = survived ? "survived" : "lost";
             run.verdict = survived
                     ? "Survived. The database died mid-transfer, nothing half-finished was left behind, and the retry moved the money exactly once."
+                    + (eventLanded ? " The event reached the broker once and the consumer projected it once." : "")
                     : "Something did not hold. The steps above say what.";
             run.step(survived ? "verdict" : "verdict-bad", survived ? "Survived" : "Did not survive",
                     run.verdict, Map.of());
@@ -313,6 +327,89 @@ public class DemoRunner {
                             + (outcome.replayed() ? ", replayed" : ""));
         } catch (Throwable t) {
             return new Attempt(null, null, "Failed: " + t.getClass().getSimpleName() + " — " + rootMessage(t));
+        }
+    }
+
+
+    // ---------------------------------------------------------------- the broker half
+
+    /**
+     * Follows the event out of the outbox: published by the relay, projected by the consumer,
+     * then delivered a second time on purpose to show the duplicate lands on the primary key
+     * and writes nothing. A broker problem is reported, never counted as lost money.
+     */
+    private boolean brokerSteps(DemoRun run, UUID transferId) {
+        try {
+            long start = System.currentTimeMillis();
+            Timestamp publishedAt = null;
+            while (System.currentTimeMillis() - start < 20_000) {
+                publishedAt = separateTimestamp("select published_at from outbox where transfer_id = ?", transferId);
+                if (publishedAt != null) {
+                    break;
+                }
+                Thread.sleep(200);
+            }
+            if (publishedAt == null) {
+                run.step("outbox-bad", "The outbox row has not reached the broker yet",
+                        "Still unpublished after 20s. The row is safe in Postgres and the relay keeps retrying; nothing about the money is affected.",
+                        map("topic", topic));
+                return false;
+            }
+            long publishedAfter = System.currentTimeMillis() - start;
+            run.step("published", "The outbox row reached Kafka",
+                    "Topic " + topic + ", published " + publishedAfter + " ms after the retry settled. The row was written inside the money transaction and the relay published it after commit.",
+                    map("topic", topic, "publishedAfterMillis", publishedAfter));
+
+            long statements = 0;
+            long statementStart = System.currentTimeMillis();
+            while (System.currentTimeMillis() - statementStart < 20_000) {
+                statements = separateLong("select count(*) from statement_entries where transfer_id = ?", transferId);
+                if (statements >= 2) {
+                    break;
+                }
+                Thread.sleep(200);
+            }
+            boolean projected = statements == 2;
+            run.step(projected ? "projected" : "projected-bad", "The consumer projected the event",
+                    projected
+                            ? "2 statement rows, one debit and one credit, written by the consumer from the Kafka event."
+                            : "Statement rows so far: " + statements + ".",
+                    map("statementEntries", statements));
+
+            KafkaTemplate<String, String> template = kafka.getIfAvailable();
+            String payload = separateString("select payload::text from outbox where transfer_id = ?", transferId);
+            if (template != null && payload != null) {
+                template.send(topic, transferId.toString(), payload).get(10, TimeUnit.SECONDS);
+                Thread.sleep(2500);
+                long afterDuplicate = separateLong("select count(*) from statement_entries where transfer_id = ?", transferId);
+                run.step(afterDuplicate == 2 ? "duplicate" : "duplicate-bad", "The same event delivered a second time",
+                        afterDuplicate == 2
+                                ? "Statement rows still 2. The second delivery hit PRIMARY KEY (transfer_id, account_id) and wrote nothing: at-least-once delivery, exactly-once effect."
+                                : "Statement rows changed to " + afterDuplicate + " after the duplicate delivery.",
+                        map("statementEntries", afterDuplicate));
+            }
+            return projected;
+        } catch (Throwable t) {
+            run.step("outbox-bad", "The broker half did not finish", rootMessage(t), map("topic", topic));
+            return false;
+        }
+    }
+
+    private Timestamp separateTimestamp(String sql, Object arg) throws Exception {
+        try (Connection connection = fresh(); PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, arg);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() ? rs.getTimestamp(1) : null;
+            }
+        }
+    }
+
+    private String separateString(String sql, Object arg) throws Exception {
+        try (Connection connection = fresh(); PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, arg);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
         }
     }
 
