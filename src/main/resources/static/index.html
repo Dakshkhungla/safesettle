@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Break my bank — Safesettle crash demo</title>
+<meta name="description" content="A live sandbox of Safesettle: press one button, kill Postgres in the middle of a money transfer, and watch the ledger either survive or say it did not.">
+<style>
+  :root {
+    --bg: #0a0b0d;
+    --panel: #101215;
+    --panel-2: #15181c;
+    --line: #23272e;
+    --line-soft: #1a1d22;
+    --text: #e8eaee;
+    --muted: #8b939e;
+    --dim: #5d646e;
+    --red: #e5484d;
+    --red-deep: #b3252a;
+    --green: #46a758;
+    --amber: #e2a33c;
+    --blue: #6e9fff;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--line); }
+  a:hover { border-bottom-color: var(--muted); }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 0 24px 96px; }
+
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 22px 0 0; font-size: 14px;
+  }
+  .brand { font-weight: 650; letter-spacing: -0.01em; }
+  .brand span { color: var(--red); }
+  .pill {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--amber); border: 1px solid #3a2f18; background: #191307;
+    padding: 2px 8px; border-radius: 999px;
+  }
+  header .right { margin-left: auto; display: flex; gap: 18px; color: var(--muted); font-size: 13px; }
+
+  .hero { padding: 56px 0 30px; max-width: 760px; }
+  h1 {
+    font-size: clamp(34px, 5.4vw, 54px); line-height: 1.03; letter-spacing: -0.035em;
+    font-weight: 640; margin: 0 0 20px;
+  }
+  h1 em { font-style: normal; color: var(--red); }
+  .lede { font-size: 17px; color: #c3c8d0; margin: 0 0 18px; max-width: 640px; }
+  .notice {
+    font-size: 13px; color: var(--muted); margin: 0; padding: 12px 14px;
+    border-left: 2px solid var(--line); background: #0d0f12;
+  }
+  .notice b { color: #c3c8d0; font-weight: 600; }
+
+  .panel {
+    display: grid; grid-template-columns: 1fr 1.15fr 1fr; gap: 1px;
+    background: var(--line); border: 1px solid var(--line);
+    margin: 30px 0 22px;
+  }
+  .cell { background: var(--panel); padding: 20px; }
+  .cell h2 {
+    font-size: 11px; letter-spacing: 0.09em; text-transform: uppercase;
+    color: var(--dim); margin: 0 0 14px; font-weight: 600;
+  }
+
+  .acct { display: flex; align-items: baseline; justify-content: space-between; padding: 7px 0; }
+  .acct + .acct { border-top: 1px solid var(--line-soft); }
+  .acct .code { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .acct .amt { font-family: var(--mono); font-size: 19px; letter-spacing: -0.02em; transition: color .3s; }
+  .acct .amt.flash { color: var(--amber); }
+  .acct .cur { font-size: 11px; color: var(--dim); margin-left: 6px; }
+  .dbdot { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-top: 16px; }
+  .dbdot i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; }
+  .dbdot.down i { background: var(--red); }
+  .dbdot.down { color: var(--red); }
+
+  .control { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  #go {
+    width: 100%; max-width: 320px; border: 0; cursor: pointer;
+    background: var(--red); color: #fff; font: 600 16px/1 var(--sans);
+    padding: 20px 18px; border-radius: 4px; letter-spacing: -0.01em;
+    box-shadow: 0 0 0 1px var(--red-deep) inset, 0 10px 30px -14px rgba(229,72,77,.9);
+    transition: transform .08s ease, background .15s;
+  }
+  #go:hover:not(:disabled) { background: #ef5157; }
+  #go:active:not(:disabled) { transform: translateY(1px); }
+  #go:disabled { background: #2a1a1c; color: #8a5a5c; box-shadow: none; cursor: progress; }
+  .modes { display: flex; gap: 14px; margin-top: 14px; font-size: 12px; color: var(--muted); flex-wrap: wrap; justify-content: center; }
+  .modes label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .modes input { accent-color: var(--red); }
+  .modes label:has(input:disabled) { opacity: .35; cursor: not-allowed; }
+  #hint { font-size: 12px; color: var(--dim); margin-top: 10px; min-height: 18px; }
+
+  .score-row { display: flex; align-items: baseline; justify-content: space-between; padding: 6px 0; }
+  .score-row + .score-row { border-top: 1px solid var(--line-soft); }
+  .score-row span { font-size: 12.5px; color: var(--muted); }
+  .score-row b { font-family: var(--mono); font-size: 17px; font-weight: 500; }
+  .score-row b.good { color: var(--green); }
+  .score-row b.bad { color: var(--red); }
+  .score-note { font-size: 11px; color: var(--dim); margin-top: 12px; }
+
+  .log { border: 1px solid var(--line); background: var(--panel); }
+  .log-head {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 18px; border-bottom: 1px solid var(--line);
+    font-size: 11px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--dim);
+  }
+  #clock { font-family: var(--mono); letter-spacing: 0; text-transform: none; font-size: 12px; color: var(--muted); }
+  #steps { list-style: none; margin: 0; padding: 6px 0; min-height: 120px; }
+  #steps .empty { color: var(--dim); font-size: 13.5px; padding: 22px 18px; }
+  .step { display: grid; grid-template-columns: 74px 1fr; gap: 14px; padding: 11px 18px; border-bottom: 1px solid var(--line-soft); animation: in .18s ease-out; }
+  .step:last-child { border-bottom: 0; }
+  @keyframes in { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
+  .step .t { font-family: var(--mono); font-size: 11.5px; color: var(--dim); padding-top: 3px; }
+  .step .body b { display: block; font-size: 14px; font-weight: 600; letter-spacing: -0.005em; }
+  .step .body p { margin: 3px 0 0; font-size: 13.5px; color: var(--muted); }
+  .step .data { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .step .data code {
+    font-family: var(--mono); font-size: 11px; color: #9aa3ae;
+    background: #0b0d10; border: 1px solid var(--line); padding: 1px 6px; border-radius: 3px;
+  }
+  .step.k-start .body b, .step.k-before .body b { color: #b9c0c9; }
+  .step.k-debit .body b, .step.k-invisible .body b { color: var(--blue); }
+  .step.k-crash .body b { color: var(--red); }
+  .step.k-failed .body b { color: var(--amber); }
+  .step.k-recovered .body b, .step.k-audit .body b, .step.k-settled .body b, .step.k-reconcile .body b { color: var(--green); }
+  .step.k-audit-bad .body b, .step.k-settled-bad .body b, .step.k-reconcile-bad .body b,
+  .step.k-error .body b, .step.k-verdict-bad .body b { color: var(--red); }
+  .step.k-verdict { background: #0f1a12; }
+  .step.k-verdict .body b { color: var(--green); font-size: 15px; }
+  .step.k-verdict-bad { background: #1a0f10; }
+
+  .explain { display: grid; grid-template-columns: repeat(2, 1fr); gap: 26px 40px; margin-top: 44px; }
+  .explain h3 { font-size: 14px; margin: 0 0 6px; font-weight: 620; letter-spacing: -0.005em; }
+  .explain p { margin: 0; font-size: 13.5px; color: var(--muted); }
+  .explain code { font-family: var(--mono); font-size: 12px; color: #b9c0c9; background: #101318; padding: 1px 5px; border-radius: 3px; border: 1px solid var(--line-soft); }
+
+  footer { margin-top: 54px; padding-top: 22px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 18px; font-size: 13px; color: var(--dim); }
+  footer a { color: var(--muted); }
+
+  @media (max-width: 860px) {
+    .panel { grid-template-columns: 1fr; }
+    .explain { grid-template-columns: 1fr; }
+    .hero { padding-top: 36px; }
+    header .right { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="brand">safesettle<span>.</span></div>
+    <div class="pill">sandbox</div>
+    <div class="right">
+      <a href="https://github.com/Dakshkhungla/safesettle">source</a>
+      <a href="https://github.com/Dakshkhungla/safesettle/blob/main/src/test/java/dev/daksh/safesettle/CrashBetweenLegsTest.java">the chaos test</a>
+    </div>
+  </header>
+
+  <section class="hero">
+    <h1>Kill the database<br>mid-transfer. <em>See what survives.</em></h1>
+    <p class="lede">
+      This page runs the real service: Java 17, Spring Boot, Postgres. Press the button and Postgres
+      dies between the debit and the credit, while the transaction is open and half written.
+      Either the ledger comes out of it with nothing half-finished, or this page says it didn't.
+    </p>
+    <p class="notice">
+      <b>Toy ledger.</b> Two sandbox accounts, no real money, no customers, no bank connection.
+      This is a crash-recovery demonstration of a portfolio project, not a payments product.
+    </p>
+  </section>
+
+  <section class="panel">
+    <div class="cell">
+      <h2>Balances</h2>
+      <div class="acct"><span class="code">ACC-1</span><span><span class="amt" id="acc1">—</span><span class="cur">INR</span></span></div>
+      <div class="acct"><span class="code">ACC-2</span><span><span class="amt" id="acc2">—</span><span class="cur">INR</span></span></div>
+      <div class="dbdot" id="dbdot"><i></i><span id="dbtxt">database up</span></div>
+    </div>
+
+    <div class="cell control">
+      <h2>One button</h2>
+      <button id="go">Kill the database</button>
+      <div class="modes">
+        <label><input type="radio" name="mode" value="connection" checked> kill the connection</label>
+        <label id="mode-process-label"><input type="radio" name="mode" value="process" id="mode-process"> SIGKILL the server</label>
+      </div>
+      <div id="hint">one run at a time</div>
+    </div>
+
+    <div class="cell">
+      <h2>Scoreboard</h2>
+      <div class="score-row"><span>attempts survived</span><b class="good" id="s-survived">0</b></div>
+      <div class="score-row"><span>attempts that lost a rupee</span><b class="bad" id="s-lost">0</b></div>
+      <div class="score-row"><span>invariant violations</span><b class="bad" id="s-violations">0</b></div>
+      <div class="score-row"><span>last run</span><b id="s-last">—</b></div>
+      <div class="score-note">Resets when the sandbox restarts. Every row is a real run against this database.</div>
+    </div>
+  </section>
+
+  <section class="log">
+    <div class="log-head"><span>what happens, as it happens</span><span id="clock">idle</span></div>
+    <ol id="steps"><li class="empty">Press the button. Each line below appears when that step actually runs.</li></ol>
+  </section>
+
+  <section class="explain">
+    <div>
+      <h3>Both legs are one transaction</h3>
+      <p>The debit, the credit, the balances, the idempotency key and the outbox row commit together or not at all. There is no window to recover from, which is why a crash between the legs leaves nothing behind.</p>
+    </div>
+    <div>
+      <h3>The retry cannot move money twice</h3>
+      <p>The client resends the same <code>Idempotency-Key</code> after the failure. The key row rolled back with everything else, so the retry is a brand-new transfer that settles exactly once.</p>
+    </div>
+    <div>
+      <h3>The audit is not the app's word</h3>
+      <p>After the crash the counts come back over a brand-new connection, not the pool that just died: transfers, ledger rows, keys, outbox rows, and both balances.</p>
+    </div>
+    <div>
+      <h3>The reconciler checks the arithmetic</h3>
+      <p>Every account's stored balance is compared with the sum of its ledger legs, and debits are compared with credits per currency. It repairs nothing on purpose.</p>
+    </div>
+  </section>
+
+  <footer>
+    <span>Built by Daksh Khungla</span>
+    <a href="https://github.com/Dakshkhungla/safesettle">github.com/Dakshkhungla/safesettle</a>
+    <span>Java 17 · Spring Boot · Postgres · Kafka outbox · Redis cache</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var state = { runId: null, polling: null, lastStep: 0, started: 0, timer: null };
+
+  function $(id) { return document.getElementById(id); }
+
+  function money(minor) {
+    return (minor / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  async function api(path, opts) {
+    try {
+      var res = await fetch(path, opts);
+      var body = await res.json().catch(function () { return {}; });
+      return { ok: res.ok, status: res.status, body: body };
+    } catch (e) {
+      return { ok: false, status: 0, body: {} };
+    }
+  }
+
+  function setBalance(el, minor) {
+    if (minor === undefined || minor === null) { el.textContent = '—'; return; }
+    var next = money(minor);
+    if (el.textContent !== next && el.textContent !== '—') {
+      el.classList.add('flash');
+      setTimeout(function () { el.classList.remove('flash'); }, 900);
+    }
+    el.textContent = next;
+  }
+
+  async function refreshState() {
+    var r = await api('/demo/state');
+    var b = r.body || {};
+    var up = b.dbUp !== false;
+    $('dbdot').classList.toggle('down', !up);
+    $('dbtxt').textContent = up ? 'database up' : 'database down';
+    if (b.accounts && b.accounts.length) {
+      setBalance($('acc1'), b.accounts[0].balanceMinor);
+      setBalance($('acc2'), b.accounts[1].balanceMinor);
+    }
+    var s = b.scoreboard || {};
+    $('s-survived').textContent = s.survived != null ? s.survived : 0;
+    $('s-lost').textContent = s.lost != null ? s.lost : 0;
+    $('s-violations').textContent = s.invariant_violations != null ? s.invariant_violations : 0;
+    $('s-last').textContent = s.last_run_at ? timeAgo(s.last_run_at) : '—';
+    if (b.demo) {
+      var proc = !!b.demo.processKillAvailable;
+      $('mode-process').disabled = !proc;
+      $('mode-process-label').title = proc ? '' : 'this deployment has no PGDATA to signal';
+    }
+  }
+
+  function timeAgo(value) {
+    var t = new Date(value).getTime();
+    if (isNaN(t)) { return '—'; }
+    var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.round(s / 60) + 'm ago';
+    return Math.round(s / 3600) + 'h ago';
+  }
+
+  function clearLog() {
+    $('steps').innerHTML = '';
+    state.lastStep = 0;
+  }
+
+  function addStep(step) {
+    var li = document.createElement('li');
+    li.className = 'step k-' + (step.kind || 'start');
+    var t = document.createElement('div');
+    t.className = 't';
+    t.textContent = step.atMillis != null ? '+' + (step.atMillis / 1000).toFixed(2) + 's' : '';
+    var body = document.createElement('div');
+    body.className = 'body';
+    var b = document.createElement('b');
+    b.textContent = step.title || '';
+    body.appendChild(b);
+    if (step.detail) {
+      var p = document.createElement('p');
+      p.textContent = step.detail;
+      body.appendChild(p);
+    }
+    if (step.data && Object.keys(step.data).length) {
+      var wrap = document.createElement('div');
+      wrap.className = 'data';
+      Object.keys(step.data).forEach(function (k) {
+        var v = step.data[k];
+        if (v === null || v === undefined || v === '') return;
+        var c = document.createElement('code');
+        c.textContent = k + '=' + (typeof v === 'object' ? JSON.stringify(v) : v);
+        wrap.appendChild(c);
+      });
+      if (wrap.children.length) body.appendChild(wrap);
+    }
+    li.appendChild(t);
+    li.appendChild(body);
+    $('steps').appendChild(li);
+  }
+
+  function renderRun(run) {
+    (run.steps || []).forEach(function (step) {
+      if (step.n > state.lastStep) { state.lastStep = step.n; addStep(step); }
+    });
+    if (run.status !== 'running' && run.verdict) {
+      $('clock').textContent = run.status === 'survived' ? 'survived' : run.status;
+    }
+  }
+
+  function follow(runId) {
+    state.runId = runId;
+    state.started = Date.now();
+    state.timer = setInterval(function () {
+      var elapsed = ((Date.now() - state.started) / 1000).toFixed(1);
+      $('clock').textContent = 'running · ' + elapsed + 's';
+    }, 100);
+
+    var tick = async function () {
+      var r = await api('/demo/runs/' + runId);
+      if (!r.ok) { state.polling = setTimeout(tick, 500); return; }
+      renderRun(r.body);
+      if (r.body.status === 'running') {
+        state.polling = setTimeout(tick, 350);
+      } else {
+        clearInterval(state.timer);
+        reset();
+        refreshState();
+      }
+    };
+    tick();
+  }
+
+  function reset() {
+    var btn = $('go');
+    btn.disabled = false;
+    btn.textContent = 'Kill the database again';
+    $('hint').textContent = 'one run at a time';
+  }
+
+  async function press() {
+    if ($('go').disabled) return;
+    var btn = $('go');
+    btn.disabled = true;
+    btn.textContent = 'Killing the database…';
+    $('hint').textContent = 'this really runs';
+    clearLog();
+    var mode = document.querySelector('input[name=mode]:checked').value;
+    var r = await api('/demo/runs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: mode })
+    });
+    if (!r.ok) {
+      addStep({ kind: 'error', title: 'Not now', detail: r.body.message || 'the sandbox refused this run' });
+      if (r.body.runId) { follow(r.body.runId); } else { reset(); }
+      return;
+    }
+    follow(r.body.id);
+  }
+
+  $('go').addEventListener('click', press);
+  refreshState();
+  setInterval(function () { if (!state.runId) refreshState(); }, 6000);
+})();
+</script>
+</body>
+</html>

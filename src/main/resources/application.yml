@@ -44,6 +44,14 @@ spring:
       enable-auto-commit: false
 
 ledger:
+  demo:
+    # Off unless a deployment deliberately turns it on. When it is on, /demo can kill this
+    # service's own database between the legs of a transfer. Never enable it against data
+    # you care about.
+    enabled: ${LEDGER_DEMO_ENABLED:false}
+    # PGDATA of the Postgres this demo is allowed to SIGKILL. Empty means the harsher mode
+    # is not offered; the connection kill always is.
+    pg-data: ${LEDGER_DEMO_PG_DATA:}
   cache:
     # The cache is never an input to a decision: only GET balance reads it.
     enabled: ${LEDGER_CACHE_ENABLED:true}

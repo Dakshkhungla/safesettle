@@ -1,0 +1,41 @@
+# Safesettle crash demo: one container that holds the app, Postgres and Redis.
+#
+# This image exists so the sandbox is self-contained on a free host: no managed database,
+# no broker, no card. It is not the production image (see ./Dockerfile for that). Kafka is
+# left off because the money path never touches it: the relay and the consumer are the two
+# switches application.yml already provides, and the README says what that costs.
+#
+# Build:  docker build -f deploy/Dockerfile.demo -t safesettle-demo .
+# Run:    docker run -p 8080:8080 -e LEDGER_DEMO_ENABLED=true safesettle-demo
+
+FROM maven:3.9-eclipse-temurin-17 AS build
+WORKDIR /build
+COPY pom.xml .
+RUN mvn -B -q dependency:go-offline
+COPY src ./src
+RUN mvn -B -q -DskipTests package
+
+FROM eclipse-temurin:17-jre-jammy
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql redis-server supervisor gosu \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV PGDATA=/data/pg \
+    LEDGER_DB_URL=jdbc:postgresql://127.0.0.1:5432/ledger \
+    LEDGER_DB_USER=ledger \
+    LEDGER_DB_PASSWORD=ledger \
+    LEDGER_DEMO_ENABLED=true \
+    LEDGER_DEMO_PG_DATA=/data/pg \
+    LEDGER_KAFKA_RELAY_ENABLED=false \
+    LEDGER_KAFKA_CONSUMER_ENABLED=false \
+    JAVA_TOOL_OPTIONS="-Xmx256m -Xss512k -XX:MaxMetaspaceSize=128m -XX:+UseSerialGC"
+
+WORKDIR /app
+COPY --from=build /build/target/safesettle-0.1.0.jar /app/app.jar
+COPY deploy/supervisord.conf /etc/supervisor/conf.d/safesettle.conf
+COPY deploy/run-postgres.sh deploy/run-app.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/run-postgres.sh /usr/local/bin/run-app.sh
+
+EXPOSE 8080
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/supervisord.conf", "-n"]
